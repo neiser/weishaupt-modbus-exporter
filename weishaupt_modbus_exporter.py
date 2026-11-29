@@ -44,11 +44,11 @@ REGISTERS = [
     ('hot_water_temperature_celsius', 'gauge', INPUT, 32102, 0.1, 'Warmwassertemperatur'),
     ('fault_free', 'gauge', INPUT, 33102, 1, '1 = störungsfreier Betrieb, 0 = Fehler aktiv'),
     ('performance_request_ratio', 'gauge', INPUT, 33103, 1, 'Leistungsanforderung in %'),
-    ('water_inlet_temperature_celsius', 'gauge', INPUT, 33104, 0.1, 'Vorlauftemperatur'),
+    ('lwt_temperature_celsius', 'gauge', INPUT, 33104, 0.1, 'Vorlauftemperatur Wärmepumpe (LWT)'),
     ('water_outlet_temperature_celsius', 'gauge', INPUT, 33105, 0.1, 'Rücklauftemperatur'),
-    # 33107 is not in 83807301; it matches the portal value "Wärmetauscher Innen", see README.
-    ('lwt_temperature_celsius', 'gauge', INPUT, 33107, 0.1, 'Vorlauftemperatur LWT (B4)'),
-    ('sum_flow_temperature_celsius', 'gauge', INPUT, 33111, 0.1, 'Summenvorlauf (B7)'),
+    # 33107 is not in 83807301; it matches the portal value "Wärmetauscher Innen".
+    ('inside_heat_exchanger_temperature_celsius', 'gauge', INPUT, 33107, 0.1, 'Wärmetauscher innen'),
+    ('water_inlet_temperature_celsius', 'gauge', INPUT, 33111, 0.1, 'Vorlauftemperatur Heizkreis (Summenvorlauf B7)'),
     ('wez2_state', 'gauge', INPUT, 34101, 1, 'Status 2. WEZ'),
     # 83807301 calls 34102 "Betriebsstunden 2ter WEZ"; its value matches the portal value "Schaltspiele E1".
     ('heating1_cycles_total', 'counter', INPUT, 34102, 1, 'Schaltspiele E-Heizung 1'),
@@ -58,24 +58,14 @@ REGISTERS = [
     ('sg_ready2_state', 'gauge', INPUT, 35102, 1, 'Eingang SG Ready 2'),
     ('total_energy_per_day', 'gauge', INPUT, 36101, 1, 'Thermische Energie gesamt heute in kWh'),
     ('total_energy_yesterday', 'gauge', INPUT, 36102, 1, 'Thermische Energie gesamt gestern in kWh'),
-    ('total_energy_per_month', 'gauge', INPUT, 36103, 1, 'Thermische Energie gesamt Monat in kWh'),
-    ('total_energy_per_year', 'gauge', INPUT, 36104, 1, 'Thermische Energie gesamt Jahr in kWh'),
     ('heating_energy_per_day', 'gauge', INPUT, 36201, 1, 'Thermische Energie Heizen heute in kWh'),
     ('heating_energy_yesterday', 'gauge', INPUT, 36202, 1, 'Thermische Energie Heizen gestern in kWh'),
-    ('heating_energy_per_month', 'gauge', INPUT, 36203, 1, 'Thermische Energie Heizen Monat in kWh'),
-    ('heating_energy_per_year', 'gauge', INPUT, 36204, 1, 'Thermische Energie Heizen Jahr in kWh'),
     ('water_energy_per_day', 'gauge', INPUT, 36301, 1, 'Thermische Energie Warmwasser heute in kWh'),
     ('water_energy_yesterday', 'gauge', INPUT, 36302, 1, 'Thermische Energie Warmwasser gestern in kWh'),
-    ('water_energy_per_month', 'gauge', INPUT, 36303, 1, 'Thermische Energie Warmwasser Monat in kWh'),
-    ('water_energy_per_year', 'gauge', INPUT, 36304, 1, 'Thermische Energie Warmwasser Jahr in kWh'),
     ('cooling_energy_per_day', 'gauge', INPUT, 36401, 1, 'Thermische Energie Kühlen heute in kWh'),
-    ('cooling_energy_per_month', 'gauge', INPUT, 36403, 1, 'Thermische Energie Kühlen Monat in kWh'),
-    ('cooling_energy_per_year', 'gauge', INPUT, 36404, 1, 'Thermische Energie Kühlen Jahr in kWh'),
     # 367xx is not in 83807301; known from the Home Assistant community.
     ('electrical_energy_per_day', 'gauge', INPUT, 36701, 1, 'Elektrische Energie heute in kWh'),
     ('electrical_energy_yesterday', 'gauge', INPUT, 36702, 1, 'Elektrische Energie gestern in kWh'),
-    ('electrical_energy_per_month', 'gauge', INPUT, 36703, 1, 'Elektrische Energie Monat in kWh'),
-    ('electrical_energy_per_year', 'gauge', INPUT, 36704, 1, 'Elektrische Energie Jahr in kWh'),
     ('pv_power_setpoint_watts', 'gauge', HOLDING, 40002, 1, 'SollwertPV (Leistungsvorgabe, z. B. von evcc)'),
     ('room_comfort_set_temperature_celsius', 'gauge', HOLDING, 41105, 0.1, 'Raumsolltemperatur Komfort Heizkreis 1'),
     ('room_normal_set_temperature_celsius', 'gauge', HOLDING, 41106, 0.1, 'Raumsolltemperatur Normal Heizkreis 1'),
@@ -175,7 +165,7 @@ def collect(client, heater1_watts):
         lines += [f'# HELP {name} {help_text}', f'# TYPE {name} gauge', f'{name} {value}',
                   f'# HELP {name}_info {help_text}', f'# TYPE {name}_info gauge', f'{name}_info{{value="{label}"}} 1']
     inputs = ('performance_request_ratio', 'current_outside_temperature_celsius',
-              'water_inlet_temperature_celsius', 'operating_state')
+              'lwt_temperature_celsius', 'operating_state')
     if all(k in values for k in inputs):
         power = estimated_power(*(values[k] for k in inputs))
         if values.get('heating1_state', 0) > 0:
@@ -215,8 +205,8 @@ MODBUS_MAX_AGE = 60
 BLOCK_BACKOFF = (30 * 60, 6 * 3600)
 ERROR_BACKOFF_MAX = 3600
 
-# (group, name, metric, type, unit, help). Values that Modbus reports too are left out; the statistics are
-# kept under web_ names because they have decimals and Modbus reads 0 for month and year.
+# (group, name, metric, type, unit, help). Values that Modbus reports too are left out. Modbus reads 0 for the
+# month and year statistics, so those come from the portal.
 PORTAL_VALUES = [
     ('Heizkreis', 'AT Mittelwert', 'average_outside_temperature_celsius', 'gauge', '°C',
      'Außentemperatur Mittelwert'),
@@ -239,8 +229,6 @@ PORTAL_VALUES = [
     ('Wärmepumpe', 'Wärmetauscher AG Mitte', 'outside_heat_exchanger_middle_temperature_celsius', 'gauge', '°C',
      'Wärmetauscher Außengerät Mitte'),
     ('Wärmepumpe', 'Druckgas', 'pressure_gas_temperature_celsius', 'gauge', '°C', 'Druckgastemperatur'),
-    ('Wärmepumpe', 'Wärmetauscher Innen', 'inside_heat_exchanger_temperature_celsius', 'gauge', '°C',
-     'Wärmetauscher innen'),
     ('Wärmepumpe', 'Kältemittel Innen', 'refrigerant_inside_temperature_celsius', 'gauge', '°C',
      'Kältemitteltemperatur innen'),
     ('Wärmepumpe', 'Betriebsstd. Verdichter', 'compressor_operating_hours', 'counter', 'h',
@@ -251,9 +239,8 @@ PORTAL_VALUES = [
     ('2. WEZ', 'Betriebsstunden E2', 'heating2_operating_hours', 'counter', 'h', 'Betriebsstunden E-Heizung 2'),
     ('2. WEZ', 'Schaltspiele E2', 'heating2_cycles_total', 'counter', '', 'Schaltspiele E-Heizung 2'),
 ] + [
-    ('Statistik', f'{label} {period}', f'web_{metric}_energy_{suffix}', 'gauge', 'kWh',
-     f'{label} {period} in kWh (WEM-Portal)')
-    for period, suffix in (('Tag', 'per_day'), ('Monat', 'per_month'), ('Jahr', 'per_year'))
+    ('Statistik', f'{label} {period}', f'{metric}_energy_{suffix}', 'gauge', 'kWh', f'{label} {period} in kWh')
+    for period, suffix in (('Monat', 'per_month'), ('Jahr', 'per_year'))
     for label, metric in (('th. Energie Heizen', 'heating'), ('th. Energie WW', 'water'),
                           ('th. Energie gesamt', 'total'), ('elektrische Energie', 'electrical'))
 ]
@@ -266,7 +253,7 @@ VALVE = ('Wärmepumpe', 'Stellung Umschaltventil')
 # (portal cell, unit, Modbus value, tolerance): a refresh that disagrees with Modbus is an old snapshot.
 FRESHNESS_CHECKS = [
     (('Heizkreis', 'Außentemperatur'), '°C', 'current_outside_temperature_celsius', 1.0),
-    (('Wärmepumpe', 'LWT'), '°C', 'water_inlet_temperature_celsius', 3.0),
+    (('Wärmepumpe', 'LWT'), '°C', 'lwt_temperature_celsius', 3.0),
     (('2. WEZ', 'Schaltspiele E1'), '', 'heating1_cycles_total', 1),
 ]
 COMPRESSOR_FREQUENCY = ('Wärmepumpe', 'Ist Frequenz Verdichter')

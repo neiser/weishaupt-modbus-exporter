@@ -42,20 +42,20 @@ function code 3.
 | `operating_state`, `operating_state_info{value}` | gauge | 33101 | Heat pump operating state |
 | `fault_free` | gauge | 33102 | 1 = no fault, 0 = fault active |
 | `performance_request_ratio` | gauge | 33103 | Requested power in percent |
-| `water_inlet_temperature_celsius` | gauge | 33104 | Flow temperature |
+| `lwt_temperature_celsius` | gauge | 33104 | Flow temperature of the heat pump, portal value "LWT" |
 | `water_outlet_temperature_celsius` | gauge | 33105 | Return temperature |
-| `lwt_temperature_celsius` | gauge | 33107 | Flow temperature LWT (B4), undocumented |
-| `sum_flow_temperature_celsius` | gauge | 33111 | Common flow temperature (B7) |
+| `inside_heat_exchanger_temperature_celsius` | gauge | 33107 | Inside heat exchanger temperature, undocumented |
+| `water_inlet_temperature_celsius` | gauge | 33111 | Common flow temperature (B7), portal value "Heizkreis Vorlauftemperatur" |
 | `wez2_state` | gauge | 34101 | State of the second heat generator |
 | `heating1_cycles_total` | counter | 34102 | Switching cycles of electric heater 1 |
 | `heating1_state` | gauge | 34104 | State of electric heater 1 |
 | `heating2_state` | gauge | 34105 | State of electric heater 2 |
 | `sg_ready1_state`, `sg_ready2_state` | gauge | 35101, 35102 | SG Ready inputs |
-| `total_energy_per_day`, `_yesterday`, `_per_month`, `_per_year` | gauge | 36101-36104 | Thermal energy, total, in kWh |
-| `heating_energy_per_day`, `_yesterday`, `_per_month`, `_per_year` | gauge | 36201-36204 | Thermal energy for heating in kWh |
-| `water_energy_per_day`, `_yesterday`, `_per_month`, `_per_year` | gauge | 36301-36304 | Thermal energy for hot water in kWh |
-| `cooling_energy_per_day`, `_per_month`, `_per_year` | gauge | 36401, 36403, 36404 | Thermal energy for cooling in kWh |
-| `electrical_energy_per_day`, `_yesterday`, `_per_month`, `_per_year` | gauge | 36701-36704 | Electrical energy in kWh, undocumented |
+| `total_energy_per_day`, `_yesterday` | gauge | 36101, 36102 | Thermal energy, total, in kWh |
+| `heating_energy_per_day`, `_yesterday` | gauge | 36201, 36202 | Thermal energy for heating in kWh |
+| `water_energy_per_day`, `_yesterday` | gauge | 36301, 36302 | Thermal energy for hot water in kWh |
+| `cooling_energy_per_day` | gauge | 36401 | Thermal energy for cooling in kWh |
+| `electrical_energy_per_day`, `_yesterday` | gauge | 36701, 36702 | Electrical energy in kWh, undocumented |
 | `system_operating_mode`, `system_operating_mode_info{value}` | gauge | 40001 (holding) | System operating mode |
 | `pv_power_setpoint_watts` | gauge | 40002 (holding) | PV power setpoint, for example written by evcc |
 | `room_comfort_set_temperature_celsius`, `room_normal_…`, `room_setback_…` | gauge | 41105-41107 (holding) | Room set temperatures comfort, normal and setback, heating circuit 1 |
@@ -65,10 +65,12 @@ function code 3.
 
 Notes on the register sources:
 
-- 33107 is not part of 83807301. Its value matches the portal value "Wärmetauscher Innen"
-  (1.5 °C while the portal showed LWT 59.0 °C). It is exported as `lwt_temperature_celsius`
-  because the two values are often equal. The portal value "LWT" matches 33104, and
-  "Heizkreis Vorlauftemperatur" matches 33111.
+- The names of the flow temperatures follow the portal and the former scraper: 33104
+  matches the portal value "LWT" (`lwt_temperature_celsius`), 33111 matches "Heizkreis
+  Vorlauftemperatur" (`water_inlet_temperature_celsius`, the actual value to
+  `water_inlet_set_temperature_celsius`). The two differ while heater E1 runs, because B7
+  sits behind it.
+- 33107 is not part of 83807301. Its value matches the portal value "Wärmetauscher Innen".
 - 34102 is listed in 83807301 as "Betriebsstunden 2ter WEZ" (operating hours of the second
   heat generator). Its value matches the portal value "Schaltspiele E1" (switching cycles of
   electric heater 1), so it is exported as a counter with that meaning.
@@ -90,7 +92,7 @@ A read-only scan of all addresses (function codes 3 and 4) on firmware WWP-CPU T
 - A read of 125 registers hangs the connection until the timeout; 120 work.
 - The data points are those of 83807301 plus a few undocumented ones (33107, 34102,
   34103, 36701-36704, 36801, 41108-41112). The WEM portal shows more values than
-  Modbus offers: refrigerant, heat exchanger, hot gas and air inlet temperatures,
+  Modbus offers: refrigerant, outdoor heat exchanger, hot gas and air inlet temperatures,
   compressor frequency, operating hours and cycles, defrost cycles, switch-over
   valve, live volume flow and electrical power are not available in any register,
   neither as 16 nor as 32 bit.
@@ -98,7 +100,8 @@ A read-only scan of all addresses (function codes 3 and 4) on firmware WWP-CPU T
   36701) count up during the day and reset to 0 at local midnight; the "yesterday"
   registers (36102, 36202, 36302, 36702) hold the previous day's value. The month and
   year registers, all cooling registers (364xx) and 36801 read 0, while the portal
-  shows month and year values.
+  shows month and year values. The exporter leaves out the month and year registers and
+  the cooling registers except 36401.
 - The Modbus setting "Zugriff" has the values Aus, Ein and Service. Service allows
   access for 60 minutes only (manual 83315301); it does not add registers.
 
@@ -164,8 +167,9 @@ doubling up to 1 hour. Portal values older than 3 intervals are left out.
 The credential files are read as they are; only a trailing newline is removed.
 
 Values that Modbus reports as well (temperatures, load request, states, Schaltspiele E1)
-are left out. The statistics are exported under `web_` names: they have three decimals,
-and Modbus reads 0 for month and year. Most names are those of the former portal scraper.
+are left out. Of the statistics only month and year are exported, because Modbus reads 0
+for them; the day values come from Modbus. Most names are those of the former portal
+scraper.
 
 | Metric (`wemportal_` prefix) | Type | Unit | Portal value |
 |---|---|---|---|
@@ -181,15 +185,14 @@ and Modbus reads 0 for month and year. Most names are those of the former portal
 | `outside_heat_exchanger_inlet_temperature_celsius` | gauge | °C | Wärmetauscher AG Eintritt |
 | `outside_heat_exchanger_middle_temperature_celsius` | gauge | °C | Wärmetauscher AG Mitte |
 | `pressure_gas_temperature_celsius` | gauge | °C | Druckgas (hot gas) |
-| `inside_heat_exchanger_temperature_celsius` | gauge | °C | Wärmetauscher Innen |
 | `refrigerant_inside_temperature_celsius` | gauge | °C | Kältemittel Innen |
 | `compressor_operating_hours` | counter | h | Betriebsstd. Verdichter |
 | `compressor_cycles_total` | counter | | Schaltspiele Verdichter |
 | `defrosting_cycles_total` | counter | | Schaltspiele Abtauen |
 | `heating1_operating_hours`, `heating2_operating_hours` | counter | h | Betriebsstunden E1, E2 |
 | `heating2_cycles_total` | counter | | Schaltspiele E2 |
-| `web_{heating,water,total,electrical}_energy_per_day` | gauge | kWh | th. Energie Heizen, WW, gesamt and elektrische Energie, Tag |
-| `web_…_energy_per_month`, `web_…_energy_per_year` | gauge | kWh | the same for Monat and Jahr |
+| `{heating,water,total,electrical}_energy_per_month` | gauge | kWh | th. Energie Heizen, WW, gesamt and elektrische Energie, Monat (3 decimals) |
+| `{heating,water,total,electrical}_energy_per_year` | gauge | kWh | the same for Jahr |
 | `crossover_valve_setting_info{value}` | gauge | | Stellung Umschaltventil, for example `Heizkreis` or `Warmwasser` |
 | `device_info{wwp_sg,wwp_cpu,outdoor_unit}` | gauge | | Version WWP-SG, Version WWP-CPU, Außengerät Variante |
 | `web_up` | gauge | | 1 if the last poll got fresh values |

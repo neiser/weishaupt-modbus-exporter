@@ -57,8 +57,9 @@ class ExpertPageTest(unittest.TestCase):
         self.assertEqual(values['wemportal_outside_heat_exchanger_inlet_temperature_celsius'], '-3.0')
         self.assertEqual(values['wemportal_compressor_operating_hours'], '19076.0')
         self.assertEqual(values['wemportal_heating2_cycles_total'], '0.0')
-        self.assertEqual(values['wemportal_web_total_energy_per_month'], '1569.035')
-        self.assertEqual(values['wemportal_web_electrical_energy_per_day'], '16.891')
+        self.assertEqual(values['wemportal_total_energy_per_month'], '1569.035')
+        self.assertEqual(values['wemportal_electrical_energy_per_year'], '390.251')
+        self.assertNotIn('wemportal_inside_heat_exchanger_temperature_celsius', values)
         self.assertEqual(values['wemportal_crossover_valve_setting_info{value="Heizkreis"}'], '1')
         self.assertEqual(
             values['wemportal_device_info{wwp_sg="V2.0",wwp_cpu="T5.3",outdoor_unit="WWP LS 8-B R-E"}'], '1')
@@ -144,7 +145,7 @@ class PollTest(unittest.TestCase):
 
     def test_agrees_with_modbus(self):
         portal = self.portal(UPDATING, DONE)
-        portal.modbus = (time.monotonic(), {'current_outside_temperature_celsius': 4.3, 'water_inlet_temperature_celsius': 33.0,
+        portal.modbus = (time.monotonic(), {'current_outside_temperature_celsius': 4.3, 'lwt_temperature_celsius': 33.0,
                                             'heating1_cycles_total': 4320})
         portal.poll()
 
