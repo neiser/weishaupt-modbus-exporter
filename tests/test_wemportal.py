@@ -144,7 +144,7 @@ class PollTest(unittest.TestCase):
 
     def test_agrees_with_modbus(self):
         portal = self.portal(UPDATING, DONE)
-        portal.modbus = (time.monotonic(), {'current_outside_temperature_celsius': 4.3, 'lwt_temperature_celsius': 33.0,
+        portal.modbus = (time.monotonic(), {'current_outside_temperature_celsius': 4.3, 'water_inlet_temperature_celsius': 33.0,
                                             'heating1_cycles_total': 4320})
         portal.poll()
 

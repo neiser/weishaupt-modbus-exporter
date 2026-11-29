@@ -46,7 +46,7 @@ REGISTERS = [
     ('performance_request_ratio', 'gauge', INPUT, 33103, 1, 'Leistungsanforderung in %'),
     ('water_inlet_temperature_celsius', 'gauge', INPUT, 33104, 0.1, 'Vorlauftemperatur'),
     ('water_outlet_temperature_celsius', 'gauge', INPUT, 33105, 0.1, 'Rücklauftemperatur'),
-    # 33107 is not in 83807301; it matches the portal value "LWT" (B4).
+    # 33107 is not in 83807301; it usually matches the portal value "LWT" (B4), see README.
     ('lwt_temperature_celsius', 'gauge', INPUT, 33107, 0.1, 'Vorlauftemperatur LWT (B4)'),
     ('sum_flow_temperature_celsius', 'gauge', INPUT, 33111, 0.1, 'Summenvorlauf (B7)'),
     ('wez2_state', 'gauge', INPUT, 34101, 1, 'Status 2. WEZ'),
@@ -266,7 +266,7 @@ VALVE = ('Wärmepumpe', 'Stellung Umschaltventil')
 # (portal cell, unit, Modbus value, tolerance): a refresh that disagrees with Modbus is an old snapshot.
 FRESHNESS_CHECKS = [
     (('Heizkreis', 'Außentemperatur'), '°C', 'current_outside_temperature_celsius', 1.0),
-    (('Wärmepumpe', 'LWT'), '°C', 'lwt_temperature_celsius', 3.0),
+    (('Heizkreis', 'Vorlauftemperatur'), '°C', 'water_inlet_temperature_celsius', 3.0),
     (('2. WEZ', 'Schaltspiele E1'), '', 'heating1_cycles_total', 1),
 ]
 COMPRESSOR_FREQUENCY = ('Wärmepumpe', 'Ist Frequenz Verdichter')
