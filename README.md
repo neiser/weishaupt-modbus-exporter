@@ -1,6 +1,7 @@
 # weishaupt-modbus-exporter
 
 Prometheus exporter for Weishaupt WWP heat pumps (WWP-CPU-COM controller) via Modbus TCP.
+Optionally it also reads the "Fachmann" (expert) values from the WEM portal.
 It is a single Python 3 script that uses only the standard library.
 
 The metric names keep the `wemportal_` prefix of the former WEM portal scraper, so existing
@@ -10,7 +11,13 @@ dashboards and alerts keep working.
 
 ```
 weishaupt-modbus-exporter --host <heat pump> [--port 502] [--unit 1] [--listen 0.0.0.0:9808]
+    [--heater1-watts 3500]
+    [--wemportal [--wemportal-interval 300] [--wemportal-credentials-dir <dir>]]
 ```
+
+`--heater1-watts` is the electrical power of electric heater E1, see
+[Estimated electrical power](#estimated-electrical-power). The `--wemportal` options are
+described in [WEM portal](#wem-portal).
 
 Every scrape of `http://<listen>/metrics` reads all registers once. If the heat pump cannot
 be reached, the response only contains `wemportal_up 0`; otherwise `wemportal_up 1`.
@@ -105,13 +112,79 @@ estimates it from the load request (33103), outside temperature (30001), flow te
 - Otherwise, with r = load request in % and lift = flow − outside temperature in K:
   `408.4 + 9.0·r + 0.4·r·lift − 5.51·lift`, plus `828.04 − 12.67·r` during hot water
   or legionella protection, and at least 150 W.
+- While electric heater E1 is on (`heating1_state`, 34104), add `--heater1-watts`. The
+  default of 3500 W is the controller setting "Effizienz" of E1.
 
 The coefficients are a linear fit of 1-minute values from 2022-05 to 2024-01, when an
 electricity meter measured the heat pump of a WWP LS 8-B R-E. On data from 2023-10 to 2024-01,
 which the fit did not see, the mean absolute error is 107 W for 1-minute values, 92 W for
 15-minute averages and 1.3 kWh per day at 9.7 kWh per day on average. A model that also used
-the compressor frequency from the WEM portal was not more accurate. The electric heaters
-and defrosting are not part of the estimate. The coefficients apply to this installation only.
+the compressor frequency from the WEM portal was not more accurate. Electric heater E2 and
+defrosting are not part of the estimate. The coefficients apply to this installation only.
+
+## WEM portal
+
+With `--wemportal`, a background thread logs in to the web page of the WEM portal
+(`https://www.wemportal.com/Web/`) and reads the table of the "Fachmann" tab. Scrapes only
+read the values of the last poll and never send requests to the portal. If the portal fails,
+the Modbus metrics keep working.
+
+Each poll switches to the Fachmann tab, which makes the portal fetch fresh values from the
+heat pump, waits 25 seconds, and then sends the page's own timer postback. If the portal has
+not finished the refresh by then, the poll fails and the old values stay. A poll costs
+3 requests. The exporter keeps one session and logs in again (3 more requests) only when the
+portal answers with its login page. It sends no other postbacks, so it cannot change
+settings.
+
+The portal blocks clients that send too many requests. On HTTP 403 or 429 the exporter stops
+and waits 30 minutes, doubling up to 6 hours. After other errors it waits one interval,
+doubling up to 1 hour. Portal values older than 3 intervals are left out.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--wemportal` | off | Enable the portal source |
+| `--wemportal-interval` | 300 | Seconds between two polls, at least 60 |
+| `--wemportal-credentials-dir` | `$CREDENTIALS_DIRECTORY` | Directory with the files `wemportal-username` and `wemportal-password` |
+
+The credential files are read as they are; only a trailing newline is removed.
+
+Values that Modbus reports as well (temperatures, load request, states, Schaltspiele E1)
+are left out. The statistics are exported under `web_` names: they have three decimals,
+and Modbus reads 0 for month and year. Most names are those of the former portal scraper.
+
+| Metric (`wemportal_` prefix) | Type | Unit | Portal value |
+|---|---|---|---|
+| `average_outside_temperature_celsius` | gauge | °C | AT Mittelwert |
+| `longtime_outside_temperature_celsius` | gauge | °C | AT Langzeitwert |
+| `heatpump_set_temperature_celsius` | gauge | °C | Wärmepumpe Solltemperatur |
+| `dynamic_switch_temperature_difference_kelvin` | gauge | K | Schaltdifferenz dynamisch |
+| `pump_rotation_ratio` | gauge | % | Drehzahl Pumpe M1 |
+| `volume_flow_cubicmeter_per_hour` | gauge | m³/h | Volumenstrom |
+| `set_frequency_compressor_hertz` | gauge | Hz | Soll Frequenz Verdichter, 0 when "Aus" |
+| `frequency_compressor_hertz` | gauge | Hz | Ist Frequenz Verdichter, 0 when "Aus" |
+| `air_inlet_temperature_celsius` | gauge | °C | Luftansaugtemperatur |
+| `outside_heat_exchanger_inlet_temperature_celsius` | gauge | °C | Wärmetauscher AG Eintritt |
+| `outside_heat_exchanger_middle_temperature_celsius` | gauge | °C | Wärmetauscher AG Mitte |
+| `pressure_gas_temperature_celsius` | gauge | °C | Druckgas (hot gas) |
+| `inside_heat_exchanger_temperature_celsius` | gauge | °C | Wärmetauscher Innen |
+| `refrigerant_inside_temperature_celsius` | gauge | °C | Kältemittel Innen |
+| `compressor_operating_hours` | counter | h | Betriebsstd. Verdichter |
+| `compressor_cycles_total` | counter | | Schaltspiele Verdichter |
+| `defrosting_cycles_total` | counter | | Schaltspiele Abtauen |
+| `heating1_operating_hours`, `heating2_operating_hours` | counter | h | Betriebsstunden E1, E2 |
+| `heating2_cycles_total` | counter | | Schaltspiele E2 |
+| `web_{heating,water,total,electrical}_energy_per_day` | gauge | kWh | th. Energie Heizen, WW, gesamt and elektrische Energie, Tag |
+| `web_…_energy_per_month`, `web_…_energy_per_year` | gauge | kWh | the same for Monat and Jahr |
+| `crossover_valve_setting_info{value}` | gauge | | Stellung Umschaltventil, for example `Heizkreis` or `Warmwasser` |
+| `device_info{wwp_sg,wwp_cpu,outdoor_unit}` | gauge | | Version WWP-SG, Version WWP-CPU, Außengerät Variante |
+| `web_up` | gauge | | 1 if the last poll got fresh values |
+| `web_last_success_timestamp_seconds` | gauge | s | Time of the last poll with fresh values |
+| `web_blocked` | gauge | | 1 while backing off after HTTP 403 or 429 |
+| `web_requests_total` | counter | | HTTP requests sent to the portal, redirects included |
+
+The login, the form fields of the tab switch and the table layout come from
+[hass-WEM-Portal](https://github.com/erikkastelec/hass-WEM-Portal) (MIT, Copyright (c) 2021
+Erik Kastelec). The tests in `tests/` parse a saved, anonymized Fachmann page.
 
 ## NixOS
 
@@ -135,6 +208,12 @@ Add the flake as an input and import the module:
             enable = true;
             host = "wwp-cpu-com.grub.internal";
             # port = 502; unit = 1; listen = "127.0.0.1:9808"; extraArgs = [ ];
+            wemportal = {
+              enable = true;
+              interval = 300;
+              usernameFile = "/run/secrets/wemportal/username";
+              passwordFile = "/run/secrets/wemportal/password";
+            };
           };
         }
       ];
@@ -143,7 +222,8 @@ Add the flake as an input and import the module:
 }
 ```
 
-The service runs with `DynamicUser` and restarts automatically. The flake also provides
+The service runs with `DynamicUser` and restarts automatically. The module passes the two
+portal files to it as the systemd credentials `wemportal-username` and `wemportal-password`. The flake also provides
 `packages.x86_64-linux.default` and `overlays.default`, which adds `pkgs.weishaupt-modbus-exporter`.
 
 ## License

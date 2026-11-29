@@ -11,6 +11,13 @@
     {
       packages.${system}.default = pkgs.callPackage ./package.nix { };
 
+      checks.${system}.tests = pkgs.runCommand "weishaupt-modbus-exporter-tests" { } ''
+        cp ${./weishaupt_modbus_exporter.py} weishaupt_modbus_exporter.py
+        cp -r ${./tests} tests
+        ${pkgs.python3.interpreter} -m unittest discover -s tests -v
+        touch $out
+      '';
+
       overlays.default = final: prev: {
         weishaupt-modbus-exporter = final.callPackage ./package.nix { };
       };

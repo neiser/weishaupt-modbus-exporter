@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Prometheus exporter for Weishaupt WWP heat pumps via Modbus TCP.
+"""Prometheus exporter for Weishaupt WWP heat pumps via Modbus TCP, optionally with the WEM portal.
 
 Metric names follow the former WEM portal scraper (wemportal_*) where the meaning is the same.
 Register list: Weishaupt Datenpunktliste Modbus TCP (WWP), 83807301.
 """
 import argparse
+import html.parser
+import http.cookiejar
+import os
+import re
 import socket
 import struct
+import sys
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NO_VALUE = {-32768, -32767, -32766, -32758, -32757}
@@ -142,7 +151,7 @@ def estimated_power(request_ratio, outside, flow, state):
     return max(150, round(power))
 
 
-def collect(client):
+def collect(client, heater1_watts):
     lines = []
     values = {}
     for metric, kind, fc, register, scale, help_text in REGISTERS:
@@ -156,7 +165,7 @@ def collect(client):
         lines += [f'# HELP {name} {help_text}', f'# TYPE {name} {kind}', f'{name} {values[metric]}']
     for metric, fc, register, names, help_text in STATE_REGISTERS:
         value = client.read(fc, register)
-        if value is None:
+        if value is None or value in NO_VALUE:
             continue
         label = names[value] if isinstance(names, list) and value < len(names) else (
             names.get(value, str(value)) if isinstance(names, dict) else str(value))
@@ -167,10 +176,308 @@ def collect(client):
     inputs = ('performance_request_ratio', 'current_outside_temperature_celsius',
               'water_inlet_temperature_celsius', 'operating_state')
     if all(k in values for k in inputs):
+        power = estimated_power(*(values[k] for k in inputs))
+        if values.get('heating1_state', 0) > 0:
+            power += heater1_watts
         name = 'wemportal_heatpump_estimated_power_watts'
         lines += [f'# HELP {name} Geschätzte elektrische Leistung der Wärmepumpe, kein Messwert',
-                  f'# TYPE {name} gauge', f'{name} {estimated_power(*(values[k] for k in inputs))}']
+                  f'# TYPE {name} gauge', f'{name} {power}']
     return lines
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+WEB_URL = 'https://www.wemportal.com/Web/'
+LOGIN_URL = WEB_URL + 'Login.aspx'
+MAIN_URL = WEB_URL + 'Default.aspx'
+USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) '
+              'Chrome/142.0.0.0 Safari/537.36')
+REFRESH_BUTTON_ID = 'ctl00_DeviceContextControl1_RefreshDeviceDataButton'
+TIMER_TARGET = 'ctl00$DeviceContextControl1$timerUpdateData'
+TAB_TARGET = 'ctl00$SubMenuControl1$subMenu'
+TAB_STATE_FIELD = 'ctl00_SubMenuControl1_subMenu_ClientState'
+TAB_STATE = (
+    '{"logEntries":[{"Type":3},{"Type":1,"Index":"0","Data":{"text":"Overview","value":"110"}},'
+    '{"Type":1,"Index":"1","Data":{"text":"System:+dom","value":""}},'
+    '{"Type":1,"Index":"2","Data":{"text":"User","value":"222"}},'
+    '{"Type":1,"Index":"3","Data":{"text":"Expert","value":"223","selected":true}},'
+    '{"Type":1,"Index":"4","Data":{"text":"Statistics","value":"225"}},'
+    '{"Type":1,"Index":"5","Data":{"text":"Data+Loggers","value":"224"}}],"selectedItemIndex":"3"} ')
+EXPERT_TAB_INDEX = '3'
+REFRESH_SECONDS = 25
+BLOCK_BACKOFF = (30 * 60, 6 * 3600)
+ERROR_BACKOFF_MAX = 3600
+
+# (group, name, metric, type, unit, help). Values that Modbus reports too are left out; the statistics are
+# kept under web_ names because they have decimals and Modbus reads 0 for month and year.
+PORTAL_VALUES = [
+    ('Heizkreis', 'AT Mittelwert', 'average_outside_temperature_celsius', 'gauge', '°C',
+     'Außentemperatur Mittelwert'),
+    ('Heizkreis', 'AT Langzeitwert', 'longtime_outside_temperature_celsius', 'gauge', '°C',
+     'Außentemperatur Langzeitwert'),
+    ('Wärmepumpe', 'Solltemperatur', 'heatpump_set_temperature_celsius', 'gauge', '°C',
+     'Solltemperatur Wärmepumpe'),
+    ('Wärmepumpe', 'Schaltdifferenz dynamisch', 'dynamic_switch_temperature_difference_kelvin', 'gauge', 'K',
+     'Schaltdifferenz dynamisch'),
+    ('Wärmepumpe', 'Drehzahl Pumpe M1', 'pump_rotation_ratio', 'gauge', '%', 'Drehzahl Pumpe M1 in %'),
+    ('Wärmepumpe', 'Volumenstrom', 'volume_flow_cubicmeter_per_hour', 'gauge', 'm3/h', 'Volumenstrom'),
+    ('Wärmepumpe', 'Soll Frequenz Verdichter', 'set_frequency_compressor_hertz', 'gauge', 'Hz',
+     'Sollfrequenz Verdichter'),
+    ('Wärmepumpe', 'Ist Frequenz Verdichter', 'frequency_compressor_hertz', 'gauge', 'Hz',
+     'Istfrequenz Verdichter'),
+    ('Wärmepumpe', 'Luftansaugtemperatur', 'air_inlet_temperature_celsius', 'gauge', '°C',
+     'Luftansaugtemperatur'),
+    ('Wärmepumpe', 'Wärmetauscher AG Eintritt', 'outside_heat_exchanger_inlet_temperature_celsius', 'gauge', '°C',
+     'Wärmetauscher Außengerät Eintritt'),
+    ('Wärmepumpe', 'Wärmetauscher AG Mitte', 'outside_heat_exchanger_middle_temperature_celsius', 'gauge', '°C',
+     'Wärmetauscher Außengerät Mitte'),
+    ('Wärmepumpe', 'Druckgas', 'pressure_gas_temperature_celsius', 'gauge', '°C', 'Druckgastemperatur'),
+    ('Wärmepumpe', 'Wärmetauscher Innen', 'inside_heat_exchanger_temperature_celsius', 'gauge', '°C',
+     'Wärmetauscher innen'),
+    ('Wärmepumpe', 'Kältemittel Innen', 'refrigerant_inside_temperature_celsius', 'gauge', '°C',
+     'Kältemitteltemperatur innen'),
+    ('Wärmepumpe', 'Betriebsstd. Verdichter', 'compressor_operating_hours', 'counter', 'h',
+     'Betriebsstunden Verdichter'),
+    ('Wärmepumpe', 'Schaltspiele Verdichter', 'compressor_cycles_total', 'counter', '', 'Schaltspiele Verdichter'),
+    ('Wärmepumpe', 'Schaltspiele Abtauen', 'defrosting_cycles_total', 'counter', '', 'Schaltspiele Abtauen'),
+    ('2. WEZ', 'Betriebsstunden E1', 'heating1_operating_hours', 'counter', 'h', 'Betriebsstunden E-Heizung 1'),
+    ('2. WEZ', 'Betriebsstunden E2', 'heating2_operating_hours', 'counter', 'h', 'Betriebsstunden E-Heizung 2'),
+    ('2. WEZ', 'Schaltspiele E2', 'heating2_cycles_total', 'counter', '', 'Schaltspiele E-Heizung 2'),
+] + [
+    ('Statistik', f'{label} {period}', f'web_{metric}_energy_{suffix}', 'gauge', 'kWh',
+     f'{label} {period} in kWh (WEM-Portal)')
+    for period, suffix in (('Tag', 'per_day'), ('Monat', 'per_month'), ('Jahr', 'per_year'))
+    for label, metric in (('th. Energie Heizen', 'heating'), ('th. Energie WW', 'water'),
+                          ('th. Energie gesamt', 'total'), ('elektrische Energie', 'electrical'))
+]
+PORTAL_INFO = {
+    ('Wärmepumpe', 'Version WWP-SG'): 'wwp_sg',
+    ('Wärmepumpe', 'Version WWP-CPU'): 'wwp_cpu',
+    ('Wärmepumpe', 'Außengerät Variante'): 'outdoor_unit',
+}
+VALVE = ('Wärmepumpe', 'Stellung Umschaltventil')
+NUMBER = re.compile(r'(-?\d+(?:[.,]\d+)?)\s*(\S*)')
+
+
+def squash(text):
+    return ' '.join(text.split())
+
+
+class PortalPage(html.parser.HTMLParser):
+    def __init__(self, body):
+        super().__init__()
+        self.fields = {}
+        self.login = False
+        self.refreshing = False
+        self.cells = {}
+        self._group = self._name = self._value = None
+        self._capture = None
+        self._text = []
+        self.feed(body)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        classes = (a.get('class') or '').split()
+        if tag == 'input' and a.get('name'):
+            if a.get('type') == 'hidden':
+                self.fields[a['name']] = a.get('value') or ''
+            if a['name'] == 'ctl00$content$tbxUserName':
+                self.login = True
+        if a.get('id') == REFRESH_BUTTON_ID and 'rbDisabled' in classes:
+            self.refreshing = True
+        if tag in ('th', 'td'):
+            if 'simpleDataHeaderTextCell' in classes:
+                self._capture = 'group'
+            elif 'simpleDataNameCell' in classes:
+                self._capture = 'name'
+            elif 'simpleDataValueCell' in classes or 'simpleDataValueEnumCell' in classes:
+                self._capture = 'value'
+            self._text = []
+
+    def handle_data(self, data):
+        if self._capture:
+            self._text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ('th', 'td') and self._capture:
+            setattr(self, '_' + self._capture, squash(''.join(self._text)))
+            self._capture = None
+        elif tag == 'tr' and self._group and self._name and self._value is not None:
+            self.cells[(self._group, self._name)] = self._value
+            self._name = self._value = None
+
+
+def parse_number(text, unit):
+    if unit == 'Hz' and text == 'Aus':
+        return 0.0
+    match = NUMBER.fullmatch(text)
+    if not match or match.group(2).casefold() != unit.casefold():
+        return None
+    return float(match.group(1).replace(',', '.'))
+
+
+def label_value(text):
+    return text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
+
+
+def portal_lines(cells):
+    lines = []
+    for group, name, metric, kind, unit, help_text in PORTAL_VALUES:
+        value = parse_number(cells.get((group, name), ''), unit)
+        if value is None:
+            continue
+        metric = 'wemportal_' + metric
+        lines += [f'# HELP {metric} {help_text}', f'# TYPE {metric} {kind}', f'{metric} {value}']
+    if VALVE in cells:
+        metric = 'wemportal_crossover_valve_setting_info'
+        lines += [f'# HELP {metric} Stellung Umschaltventil', f'# TYPE {metric} gauge',
+                  f'{metric}{{value="{label_value(cells[VALVE])}"}} 1']
+    labels = ','.join(f'{label}="{label_value(cells[key])}"' for key, label in PORTAL_INFO.items() if key in cells)
+    if labels:
+        metric = 'wemportal_device_info'
+        lines += [f'# HELP {metric} Versionen und Außengerät', f'# TYPE {metric} gauge', f'{metric}{{{labels}}} 1']
+    return lines
+
+
+class Blocked(Exception):
+    pass
+
+
+class PortalError(Exception):
+    pass
+
+
+class WemPortal:
+    """Polls the Fachmann tab in a background thread. Posts only the tab switch and the timer: other
+    postbacks change settings."""
+
+    def __init__(self, username, password, interval):
+        self.username = username
+        self.password = password
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.lines = []
+        self.last_success = 0
+        self.up = 0
+        self.blocked = 0
+        self.requests = 0
+        self.page = None
+        self.opener = None
+
+    def metrics(self):
+        with self.lock:
+            fresh = time.time() - self.last_success <= 3 * self.interval
+            lines = list(self.lines) if fresh else []
+            health = [('up', 'gauge', self.up, '1 if the last poll of the WEM portal got fresh values'),
+                      ('last_success_timestamp_seconds', 'gauge', self.last_success,
+                       'Time of the last poll of the WEM portal with fresh values'),
+                      ('blocked', 'gauge', self.blocked, '1 while backing off after HTTP 403 or 429'),
+                      ('requests_total', 'counter', self.requests, 'HTTP requests sent to the WEM portal')]
+        for name, kind, value, help_text in health:
+            name = 'wemportal_web_' + name
+            lines += [f'# HELP {name} {help_text}', f'# TYPE {name} {kind}', f'{name} {value}']
+        return lines
+
+    def run(self):
+        failures = blocks = 0
+        while True:
+            start = time.monotonic()
+            try:
+                lines = self.poll()
+                with self.lock:
+                    self.lines, self.last_success, self.up, self.blocked = lines, time.time(), 1, 0
+                failures = blocks = 0
+                wait = self.interval
+            except Blocked as e:
+                self.page = None
+                wait = min(BLOCK_BACKOFF[0] * 2 ** blocks, BLOCK_BACKOFF[1])
+                blocks += 1
+                with self.lock:
+                    self.up, self.blocked = 0, 1
+                log(f'wemportal: HTTP {e}, backing off {wait // 60} min')
+            except Exception as e:
+                failures += 1
+                wait = min(self.interval * 2 ** (failures - 1), max(self.interval, ERROR_BACKOFF_MAX))
+                with self.lock:
+                    self.up = 0
+                log(f'wemportal: {type(e).__name__}: {e}, next try in {wait} s')
+            time.sleep(max(0.0, start + wait - time.monotonic()))
+
+    def poll(self):
+        if self.page is None:
+            self.page = self._login()
+        page = self._postback(self.page, TAB_TARGET, EXPERT_TAB_INDEX, {TAB_STATE_FIELD: TAB_STATE})
+        if page.login:
+            log('wemportal: session expired, logging in again')
+            self.page = self._login()
+            page = self._postback(self.page, TAB_TARGET, EXPERT_TAB_INDEX, {TAB_STATE_FIELD: TAB_STATE})
+        if page.login:
+            raise PortalError('no session after login')
+        time.sleep(REFRESH_SECONDS)
+        page = self._postback(page, TIMER_TARGET)
+        if page.login:
+            raise PortalError('session expired during refresh')
+        self.page = page
+        if page.refreshing:
+            raise PortalError('data refresh not finished')
+        lines = portal_lines(page.cells)
+        if not lines:
+            raise PortalError('no Fachmann values on the page')
+        return lines
+
+    def _login(self):
+        jar = http.cookiejar.CookieJar()
+        jar.set_cookie(http.cookiejar.Cookie(
+            0, 'AspxAutoDetectCookieSupport', '1', None, False, 'www.wemportal.com', True, False,
+            '/', True, False, None, False, None, None, {}))
+        portal = self
+
+        class CountingRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                portal._count()
+                return super().redirect_request(*args)
+
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), CountingRedirect())
+        page = self._request(LOGIN_URL)
+        page = self._request(LOGIN_URL, dict(page.fields, **{
+            'ctl00$content$tbxUserName': self.username,
+            'ctl00$content$tbxPassword': self.password,
+            'ctl00$content$btnLogin': 'Anmelden'}))
+        if page.login:
+            raise PortalError('login failed')
+        return page
+
+    def _postback(self, page, target, argument='', extra=None):
+        return self._request(MAIN_URL, dict(page.fields, __EVENTTARGET=target, __EVENTARGUMENT=argument,
+                                            **(extra or {})))
+
+    def _count(self):
+        with self.lock:
+            self.requests += 1
+
+    def _request(self, url, form=None):
+        self._count()
+        data = urllib.parse.urlencode(form).encode() if form is not None else None
+        request = urllib.request.Request(url, data=data, headers={
+            'User-Agent': USER_AGENT, 'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+            'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8'})
+        try:
+            with self.opener.open(request, timeout=60) as response:
+                body = response.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                raise Blocked(e.code) from None
+            self.page = None
+            raise PortalError(f'HTTP {e.code} from {url}') from None
+        return PortalPage(body.decode('utf-8', 'replace'))
+
+
+def read_credential(directory, name):
+    with open(os.path.join(directory, name), encoding='utf-8') as f:
+        return f.read().rstrip('\r\n')
 
 
 def main():
@@ -179,20 +486,39 @@ def main():
     parser.add_argument('--port', type=int, default=502)
     parser.add_argument('--unit', type=int, default=1)
     parser.add_argument('--listen', default='0.0.0.0:9808')
+    parser.add_argument('--heater1-watts', type=int, default=3500,
+                        help='electrical power of heater E1, added to the estimate while it is on '
+                             '(default: the controller setting "Effizienz" of E1)')
+    parser.add_argument('--wemportal', action='store_true', help='also poll the Fachmann tab of the WEM portal')
+    parser.add_argument('--wemportal-interval', type=int, default=300, help='seconds between portal polls')
+    parser.add_argument('--wemportal-credentials-dir', default=os.environ.get('CREDENTIALS_DIRECTORY'),
+                        help='directory with the files wemportal-username and wemportal-password '
+                             '(default: $CREDENTIALS_DIRECTORY)')
     args = parser.parse_args()
+    if args.wemportal and args.wemportal_interval < 60:
+        parser.error('--wemportal-interval must be at least 60')
+    if args.wemportal and not args.wemportal_credentials_dir:
+        parser.error('--wemportal needs --wemportal-credentials-dir or $CREDENTIALS_DIRECTORY')
 
     client = ModbusClient(args.host, args.port, args.unit)
     lock = threading.Lock()
+    portal = None
+    if args.wemportal:
+        portal = WemPortal(read_credential(args.wemportal_credentials_dir, 'wemportal-username'),
+                           read_credential(args.wemportal_credentials_dir, 'wemportal-password'),
+                           args.wemportal_interval)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             with lock:
                 try:
-                    lines = collect(client) + ['wemportal_up 1']
+                    lines = collect(client, args.heater1_watts) + ['wemportal_up 1']
                 except OSError as e:
                     client.close()
                     self.log_message('modbus error: %s', e)
                     lines = ['wemportal_up 0']
+            if portal:
+                lines += portal.metrics()
             body = ('\n'.join(lines) + '\n').encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
@@ -205,7 +531,10 @@ def main():
                 super().log_message(fmt, *a)
 
     host, port = args.listen.rsplit(':', 1)
-    ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
+    server = ThreadingHTTPServer((host, int(port)), Handler)
+    if portal:
+        threading.Thread(target=portal.run, daemon=True).start()
+    server.serve_forever()
 
 
 if __name__ == '__main__':

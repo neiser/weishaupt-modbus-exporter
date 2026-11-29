@@ -36,6 +36,26 @@ in
       description = "Address and port the HTTP metrics endpoint listens on.";
     };
 
+    wemportal = {
+      enable = lib.mkEnableOption "polling the Fachmann tab of the WEM portal";
+
+      interval = lib.mkOption {
+        type = lib.types.ints.between 60 86400;
+        default = 300;
+        description = "Seconds between two portal polls.";
+      };
+
+      usernameFile = lib.mkOption {
+        type = lib.types.path;
+        description = "File with the WEM portal user name, passed to the service as a systemd credential.";
+      };
+
+      passwordFile = lib.mkOption {
+        type = lib.types.path;
+        description = "File with the WEM portal password, passed to the service as a systemd credential.";
+      };
+    };
+
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -45,7 +65,7 @@ in
 
   config = lib.mkIf cfg.enable {
     systemd.services.weishaupt-modbus-exporter = {
-      description = "Prometheus exporter for the Weishaupt heat pump (Modbus TCP)";
+      description = "Prometheus exporter for the Weishaupt heat pump";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
@@ -56,7 +76,14 @@ in
           "--port" (toString cfg.port)
           "--unit" (toString cfg.unit)
           "--listen" cfg.listen
+        ] ++ lib.optionals cfg.wemportal.enable [
+          "--wemportal"
+          "--wemportal-interval" (toString cfg.wemportal.interval)
         ] ++ cfg.extraArgs);
+        LoadCredential = lib.optionals cfg.wemportal.enable [
+          "wemportal-username:${cfg.wemportal.usernameFile}"
+          "wemportal-password:${cfg.wemportal.passwordFile}"
+        ];
         DynamicUser = true;
         Restart = "always";
         RestartSec = 10;
