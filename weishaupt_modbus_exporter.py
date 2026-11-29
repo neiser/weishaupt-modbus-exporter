@@ -472,7 +472,8 @@ class WemPortal:
         refresh_seconds = time.monotonic() - started
         if not page.cells:
             raise PageError('no Fachmann table on the page')
-        self._check_fresh(page.cells)
+        compared = self._check_fresh(page.cells)
+        log(f'wemportal: fresh after {refresh_seconds:.0f} s, portal/Modbus: {compared}')
         lines = portal_lines(page.cells)
         self.previous_cells = page.cells
         with self.lock:
@@ -480,14 +481,20 @@ class WemPortal:
         return lines
 
     def _check_fresh(self, cells):
+        """Returns the compared values as text for the log."""
         updated, modbus = self.modbus
-        if time.monotonic() - updated <= MODBUS_MAX_AGE:
-            for key, unit, metric, tolerance in FRESHNESS_CHECKS:
-                portal = parse_number(cells.get(key, ''), unit)
-                if portal is not None and metric in modbus and abs(portal - modbus[metric]) > tolerance:
-                    raise StaleData(f'{key[1]} {portal} differs from Modbus {modbus[metric]}')
+        if time.monotonic() - updated > MODBUS_MAX_AGE:
+            modbus = {}
+        compared = []
+        for key, unit, metric, tolerance in FRESHNESS_CHECKS:
+            portal = parse_number(cells.get(key, ''), unit)
+            compared.append(f'{key[1]} {portal}/{modbus.get(metric)}')
+            if portal is not None and metric in modbus and abs(portal - modbus[metric]) > tolerance:
+                raise StaleData(f'{key[1]} {portal} differs from Modbus {modbus[metric]}')
         if cells == self.previous_cells and parse_number(cells.get(COMPRESSOR_FREQUENCY, ''), 'Hz'):
             raise StaleData('same values as the last poll while the compressor runs')
+        compared.append(f"Betrieb {cells.get(('Wärmepumpe', 'Betrieb'))}/{modbus.get('operating_state')}")
+        return ', '.join(compared)
 
     @staticmethod
     def _device_page(page):
