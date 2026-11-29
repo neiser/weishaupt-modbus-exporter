@@ -65,9 +65,10 @@ function code 3.
 
 Notes on the register sources:
 
-- 33107 is not part of 83807301. Its value usually matches the portal value "LWT" (sensor B4).
-  At the operating limit (EINSATZGRENZE) with heater E1 on, it read 1.5 °C while the portal
-  showed LWT 59.0 °C.
+- 33107 is not part of 83807301. Its value matches the portal value "Wärmetauscher Innen"
+  (1.5 °C while the portal showed LWT 59.0 °C). It is exported as `lwt_temperature_celsius`
+  because the two values are often equal. The portal value "LWT" matches 33104, and
+  "Heizkreis Vorlauftemperatur" matches 33111.
 - 34102 is listed in 83807301 as "Betriebsstunden 2ter WEZ" (operating hours of the second
   heat generator). Its value matches the portal value "Schaltspiele E1" (switching cycles of
   electric heater 1), so it is exported as a counter with that meaning.
@@ -139,8 +140,8 @@ the refresh is done: the refresh button has lost the class `rbDisabled` and the 
 A poll costs 2 requests for the tab switch plus one per timer postback, usually 4 or 5 in
 total. The exporter sends no other postbacks, so it cannot change settings.
 
-A finished refresh is published only if it is fresh: the outside temperature, the flow
-temperature (Heizkreis Vorlauftemperatur against 33104) and Schaltspiele E1 must match the
+A finished refresh is published only if it is fresh: the outside temperature, LWT
+(against 33104) and Schaltspiele E1 must match the
 Modbus values of the last scrape (within 1 K, 3 K and 1),
 and while the compressor runs the values must differ from the previous poll. Otherwise the
 poll counts in `web_refresh_failures_total`, and the last good values and their timestamp
