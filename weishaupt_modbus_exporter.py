@@ -152,6 +152,7 @@ def estimated_power(request_ratio, outside, flow, state):
 
 
 def collect(client, heater1_watts):
+    """Returns the metric lines and the decoded values."""
     lines = []
     values = {}
     for metric, kind, fc, register, scale, help_text in REGISTERS:
@@ -182,7 +183,7 @@ def collect(client, heater1_watts):
         name = 'wemportal_heatpump_estimated_power_watts'
         lines += [f'# HELP {name} Geschätzte elektrische Leistung der Wärmepumpe, kein Messwert',
                   f'# TYPE {name} gauge', f'{name} {power}']
-    return lines
+    return lines, values
 
 
 def log(message):
@@ -206,7 +207,11 @@ TAB_STATE = (
     '{"Type":1,"Index":"4","Data":{"text":"Statistics","value":"225"}},'
     '{"Type":1,"Index":"5","Data":{"text":"Data+Loggers","value":"224"}}],"selectedItemIndex":"3"} ')
 EXPERT_TAB_INDEX = '3'
-REFRESH_SECONDS = 25
+TIMER_RUNNING = re.compile(r'"enabled":true,[^}]*"uniqueID":"ctl00\$DeviceContextControl1\$timerUpdateData"')
+REFRESH_FIRST_CHECK = 10
+REFRESH_CHECK_INTERVAL = 5
+REFRESH_TIMEOUT = 60
+MODBUS_MAX_AGE = 60
 BLOCK_BACKOFF = (30 * 60, 6 * 3600)
 ERROR_BACKOFF_MAX = 3600
 
@@ -258,6 +263,13 @@ PORTAL_INFO = {
     ('Wärmepumpe', 'Außengerät Variante'): 'outdoor_unit',
 }
 VALVE = ('Wärmepumpe', 'Stellung Umschaltventil')
+# (portal cell, unit, Modbus value, tolerance): a refresh that disagrees with Modbus is an old snapshot.
+FRESHNESS_CHECKS = [
+    (('Heizkreis', 'Außentemperatur'), '°C', 'current_outside_temperature_celsius', 1.0),
+    (('Wärmepumpe', 'LWT'), '°C', 'lwt_temperature_celsius', 3.0),
+    (('2. WEZ', 'Schaltspiele E1'), '', 'heating1_cycles_total', 1),
+]
+COMPRESSOR_FREQUENCY = ('Wärmepumpe', 'Ist Frequenz Verdichter')
 NUMBER = re.compile(r'(-?\d+(?:[.,]\d+)?)\s*(\S*)')
 
 
@@ -270,7 +282,8 @@ class PortalPage(html.parser.HTMLParser):
         super().__init__()
         self.fields = {}
         self.login = False
-        self.refreshing = False
+        self.device_page = False
+        self.refreshing = bool(TIMER_RUNNING.search(body))
         self.cells = {}
         self._group = self._name = self._value = None
         self._capture = None
@@ -286,8 +299,9 @@ class PortalPage(html.parser.HTMLParser):
                 self.fields[a['name']] = a.get('value') or ''
             if a['name'] == 'ctl00$content$tbxUserName':
                 self.login = True
-        if a.get('id') == REFRESH_BUTTON_ID and 'rbDisabled' in classes:
-            self.refreshing = True
+        if a.get('id') == REFRESH_BUTTON_ID:
+            self.device_page = True
+            self.refreshing |= 'rbDisabled' in classes
         if tag in ('th', 'td'):
             if 'simpleDataHeaderTextCell' in classes:
                 self._capture = 'group'
@@ -350,6 +364,14 @@ class PortalError(Exception):
     pass
 
 
+class PageError(PortalError):
+    """A login, error or unknown page where the device page was expected."""
+
+
+class StaleData(PortalError):
+    pass
+
+
 class WemPortal:
     """Polls the Fachmann tab in a background thread. Posts only the tab switch and the timer: other
     postbacks change settings."""
@@ -364,6 +386,12 @@ class WemPortal:
         self.up = 0
         self.blocked = 0
         self.requests = 0
+        self.logins = 0
+        self.refresh_failures = 0
+        self.poll_requests = 0
+        self.refresh_seconds = 0
+        self.modbus = (0, {})
+        self.previous_cells = None
         self.page = None
         self.opener = None
 
@@ -371,11 +399,19 @@ class WemPortal:
         with self.lock:
             fresh = time.time() - self.last_success <= 3 * self.interval
             lines = list(self.lines) if fresh else []
-            health = [('up', 'gauge', self.up, '1 if the last poll of the WEM portal got fresh values'),
-                      ('last_success_timestamp_seconds', 'gauge', self.last_success,
-                       'Time of the last poll of the WEM portal with fresh values'),
-                      ('blocked', 'gauge', self.blocked, '1 while backing off after HTTP 403 or 429'),
-                      ('requests_total', 'counter', self.requests, 'HTTP requests sent to the WEM portal')]
+            health = [
+                ('up', 'gauge', self.up, '1 if the last poll of the WEM portal got fresh values'),
+                ('last_success_timestamp_seconds', 'gauge', self.last_success,
+                 'Time of the last poll of the WEM portal with confirmed fresh values'),
+                ('blocked', 'gauge', self.blocked, '1 while backing off after HTTP 403 or 429'),
+                ('requests_total', 'counter', self.requests, 'HTTP requests sent to the WEM portal'),
+                ('logins_total', 'counter', self.logins, 'Logins to the WEM portal'),
+                ('refresh_failures_total', 'counter', self.refresh_failures,
+                 'Polls whose refresh did not finish or gave old values'),
+                ('poll_requests', 'gauge', self.poll_requests, 'HTTP requests of the last poll'),
+                ('refresh_seconds', 'gauge', self.refresh_seconds,
+                 'Seconds from the tab switch to the finished refresh in the last successful poll'),
+            ]
         for name, kind, value, help_text in health:
             name = 'wemportal_web_' + name
             lines += [f'# HELP {name} {help_text}', f'# TYPE {name} {kind}', f'{name} {value}']
@@ -385,6 +421,7 @@ class WemPortal:
         failures = blocks = 0
         while True:
             start = time.monotonic()
+            requests_before = self.requests
             try:
                 lines = self.poll()
                 with self.lock:
@@ -403,30 +440,62 @@ class WemPortal:
                 wait = min(self.interval * 2 ** (failures - 1), max(self.interval, ERROR_BACKOFF_MAX))
                 with self.lock:
                     self.up = 0
+                    if isinstance(e, StaleData):
+                        self.refresh_failures += 1
                 log(f'wemportal: {type(e).__name__}: {e}, next try in {wait} s')
+            with self.lock:
+                self.poll_requests = self.requests - requests_before
             time.sleep(max(0.0, start + wait - time.monotonic()))
 
     def poll(self):
+        try:
+            return self._poll_once()
+        except PageError as e:
+            log(f'wemportal: {e}, logging in again')
+            self.page = None
+            return self._poll_once()
+
+    def _poll_once(self):
         if self.page is None:
             self.page = self._login()
-        page = self._postback(self.page, TAB_TARGET, EXPERT_TAB_INDEX, {TAB_STATE_FIELD: TAB_STATE})
-        if page.login:
-            log('wemportal: session expired, logging in again')
-            self.page = self._login()
-            page = self._postback(self.page, TAB_TARGET, EXPERT_TAB_INDEX, {TAB_STATE_FIELD: TAB_STATE})
-        if page.login:
-            raise PortalError('no session after login')
-        time.sleep(REFRESH_SECONDS)
-        page = self._postback(page, TIMER_TARGET)
-        if page.login:
-            raise PortalError('session expired during refresh')
-        self.page = page
-        if page.refreshing:
-            raise PortalError('data refresh not finished')
+        started = time.monotonic()
+        page = self._device_page(self._postback(self.page, TAB_TARGET, EXPERT_TAB_INDEX, {TAB_STATE_FIELD: TAB_STATE}))
+        time.sleep(REFRESH_FIRST_CHECK)
+        while True:
+            page = self._device_page(self._postback(page, TIMER_TARGET))
+            self.page = page
+            if not page.refreshing:
+                break
+            if time.monotonic() + REFRESH_CHECK_INTERVAL - started > REFRESH_TIMEOUT:
+                raise StaleData(f'refresh not finished after {REFRESH_TIMEOUT} s')
+            time.sleep(REFRESH_CHECK_INTERVAL)
+        refresh_seconds = time.monotonic() - started
+        if not page.cells:
+            raise PageError('no Fachmann table on the page')
+        self._check_fresh(page.cells)
         lines = portal_lines(page.cells)
-        if not lines:
-            raise PortalError('no Fachmann values on the page')
+        self.previous_cells = page.cells
+        with self.lock:
+            self.refresh_seconds = round(refresh_seconds, 1)
         return lines
+
+    def _check_fresh(self, cells):
+        updated, modbus = self.modbus
+        if time.monotonic() - updated <= MODBUS_MAX_AGE:
+            for key, unit, metric, tolerance in FRESHNESS_CHECKS:
+                portal = parse_number(cells.get(key, ''), unit)
+                if portal is not None and metric in modbus and abs(portal - modbus[metric]) > tolerance:
+                    raise StaleData(f'{key[1]} {portal} differs from Modbus {modbus[metric]}')
+        if cells == self.previous_cells and parse_number(cells.get(COMPRESSOR_FREQUENCY, ''), 'Hz'):
+            raise StaleData('same values as the last poll while the compressor runs')
+
+    @staticmethod
+    def _device_page(page):
+        if page.login:
+            raise PageError('session expired')
+        if not page.device_page:
+            raise PageError('unexpected page, maybe an error or maintenance page')
+        return page
 
     def _login(self):
         jar = http.cookiejar.CookieJar()
@@ -441,6 +510,8 @@ class WemPortal:
                 return super().redirect_request(*args)
 
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), CountingRedirect())
+        with self.lock:
+            self.logins += 1
         page = self._request(LOGIN_URL)
         page = self._request(LOGIN_URL, dict(page.fields, **{
             'ctl00$content$tbxUserName': self.username,
@@ -470,8 +541,7 @@ class WemPortal:
         except urllib.error.HTTPError as e:
             if e.code in (403, 429):
                 raise Blocked(e.code) from None
-            self.page = None
-            raise PortalError(f'HTTP {e.code} from {url}') from None
+            raise PageError(f'HTTP {e.code} from {url}') from None
         return PortalPage(body.decode('utf-8', 'replace'))
 
 
@@ -512,7 +582,10 @@ def main():
         def do_GET(self):
             with lock:
                 try:
-                    lines = collect(client, args.heater1_watts) + ['wemportal_up 1']
+                    lines, values = collect(client, args.heater1_watts)
+                    lines.append('wemportal_up 1')
+                    if portal:
+                        portal.modbus = (time.monotonic(), values)
                 except OSError as e:
                     client.close()
                     self.log_message('modbus error: %s', e)

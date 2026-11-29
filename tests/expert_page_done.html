@@ -10,6 +10,7 @@
 <input type="hidden" name="__EVENTVALIDATION" id="__EVENTVALIDATION" value="anonymized" />
 <input class="rmRootGroup rmVertical" id="ctl00_SubMenuControl1_subMenu_ClientState" name="ctl00_SubMenuControl1_subMenu_ClientState" type="hidden" />
 <span id="ctl00_DeviceContextControl1_RefreshDeviceDataButton" title="Aktualisieren" class="RadButton RadButton_Default rbImageButton RefreshDeviceDataButton" style="background-image:url('/Web/Images/Customer/Weishaupt/Commands/cmdRefresh.png');"></span>
+<span id="ctl00_DeviceContextControl1_timerUpdateData" style="visibility:hidden;display:none;"></span>
 <div id="ctl00_rdMain_C_controlExtension_groupContainer" class="DisplayDataControlRight">
                 <div id="ctl00_rdMain_C_controlExtension_rptDisplayContent_ctl00_ctl00_rpbGroupData" class="RadPanelBar RadPanelBar_Default rpbSimpleData">
 							<ul class="rpRootGroup">
@@ -659,6 +660,11 @@
 							</ul><input id="ctl00_rdMain_C_controlExtension_rptDisplayContent_ctl03_ctl00_rpbGroupData_ClientState" name="ctl00_rdMain_C_controlExtension_rptDisplayContent_ctl03_ctl00_rpbGroupData_ClientState" type="hidden" />
 						</div>
     </div
+<script type="text/javascript">
+Sys.Application.add_init(function() {
+    $create(Sys.UI._Timer, {"enabled":false,"interval":1000,"uniqueID":"ctl00$DeviceContextControl1$timerUpdateData"}, null, null, $get("ctl00_DeviceContextControl1_timerUpdateData"));
+});
+</script>
 </form>
 </body>
 </html>

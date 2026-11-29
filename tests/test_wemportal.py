@@ -1,9 +1,14 @@
 import pathlib
+import time
 import unittest
+from unittest import mock
 
 import weishaupt_modbus_exporter as exporter
 
-PAGE = (pathlib.Path(__file__).parent / 'expert_page.html').read_text(encoding='utf-8')
+FIXTURES = pathlib.Path(__file__).parent
+DONE, UPDATING, LOGIN, ERROR = (
+    (FIXTURES / name).read_text(encoding='utf-8')
+    for name in ('expert_page_done.html', 'expert_page_updating.html', 'login_page.html', 'error_page.html'))
 
 
 def samples(lines):
@@ -11,18 +16,42 @@ def samples(lines):
 
 
 class ExpertPageTest(unittest.TestCase):
-    def test_reads_all_cells(self):
-        page = exporter.PortalPage(PAGE)
+    def test_done(self):
+        page = exporter.PortalPage(DONE)
         self.assertEqual(len(page.cells), 49)
         self.assertEqual(page.cells[('2. WEZ', 'Schaltspiele E1')], '4320')
         self.assertEqual(page.cells[('Wärmepumpe', 'Betriebsstd. Verdichter')], '19076 h')
+        self.assertTrue(page.device_page)
         self.assertFalse(page.login)
         self.assertFalse(page.refreshing)
         self.assertEqual(page.fields['__EVENTVALIDATION'], 'anonymized')
         self.assertEqual(page.fields['ctl00_SubMenuControl1_subMenu_ClientState'], '')
 
+    def test_updating(self):
+        page = exporter.PortalPage(UPDATING)
+        self.assertTrue(page.device_page)
+        self.assertTrue(page.refreshing)
+
+    def test_each_refresh_marker_counts(self):
+        button_only = DONE.replace('rbImageButton RefreshDeviceDataButton', 'rbImageButton rbDisabled RefreshDeviceDataButton')
+        timer_only = DONE.replace('{"enabled":false,', '{"enabled":true,')
+        self.assertTrue(exporter.PortalPage(button_only).refreshing)
+        self.assertTrue(exporter.PortalPage(timer_only).refreshing)
+
+    def test_login_page(self):
+        page = exporter.PortalPage(LOGIN)
+        self.assertTrue(page.login)
+        self.assertFalse(page.device_page)
+        self.assertEqual(page.fields['__VIEWSTATE'], 'anonymized')
+
+    def test_error_page(self):
+        page = exporter.PortalPage(ERROR)
+        self.assertFalse(page.login)
+        self.assertFalse(page.device_page)
+        self.assertEqual(page.cells, {})
+
     def test_metrics(self):
-        values = samples(exporter.portal_lines(exporter.PortalPage(PAGE).cells))
+        values = samples(exporter.portal_lines(exporter.PortalPage(DONE).cells))
         self.assertEqual(values['wemportal_volume_flow_cubicmeter_per_hour'], '1.8')
         self.assertEqual(values['wemportal_frequency_compressor_hertz'], '39.0')
         self.assertEqual(values['wemportal_outside_heat_exchanger_inlet_temperature_celsius'], '-3.0')
@@ -36,26 +65,15 @@ class ExpertPageTest(unittest.TestCase):
         self.assertEqual(len(values), len(exporter.PORTAL_VALUES) + 2)
 
     def test_skips_values_that_modbus_has(self):
-        names = {line.split('{')[0].split()[0] for line in exporter.portal_lines(exporter.PortalPage(PAGE).cells)
+        names = {line.split('{')[0].split()[0] for line in exporter.portal_lines(exporter.PortalPage(DONE).cells)
                  if not line.startswith('#')}
-        modbus = {'wemportal_' + r[0] for r in exporter.REGISTERS} | {'wemportal_' + r[0] for r in exporter.STATE_REGISTERS}
+        modbus = {'wemportal_' + r[0] for r in exporter.REGISTERS + exporter.STATE_REGISTERS}
         self.assertFalse(names & modbus)
 
     def test_compressor_off(self):
-        page = PAGE.replace('39 Hz', 'Aus')
-        values = samples(exporter.portal_lines(exporter.PortalPage(page).cells))
+        values = samples(exporter.portal_lines(exporter.PortalPage(DONE.replace('39 Hz', 'Aus')).cells))
         self.assertEqual(values['wemportal_frequency_compressor_hertz'], '0.0')
         self.assertEqual(values['wemportal_set_frequency_compressor_hertz'], '0.0')
-
-    def test_refreshing(self):
-        page = PAGE.replace('rbImageButton RefreshDeviceDataButton', 'rbImageButton rbDisabled RefreshDeviceDataButton')
-        self.assertTrue(exporter.PortalPage(page).refreshing)
-
-    def test_login_page(self):
-        page = exporter.PortalPage('<form><input type="hidden" name="__VIEWSTATE" value="x" />'
-                                   '<input name="ctl00$content$tbxUserName" type="text" /></form>')
-        self.assertTrue(page.login)
-        self.assertEqual(page.fields, {'__VIEWSTATE': 'x'})
 
 
 class ParseNumberTest(unittest.TestCase):
@@ -69,6 +87,74 @@ class ParseNumberTest(unittest.TestCase):
         self.assertIsNone(exporter.parse_number('Aus', '°C'))
 
 
+@mock.patch.object(exporter.time, 'sleep', lambda seconds: None)
+class PollTest(unittest.TestCase):
+    def portal(self, *responses):
+        portal = exporter.WemPortal('user', 'password', 180)
+        portal.page = exporter.PortalPage(DONE)
+        replies = [exporter.PortalPage(r) for r in responses]
+        portal.sent = []
+
+        def request(url, form=None):
+            portal.sent.append(form.get('__EVENTTARGET') if form else url)
+            return replies.pop(0)
+
+        def login():
+            portal.logins += 1
+            return exporter.PortalPage(DONE)
+
+        portal._request = request
+        portal._login = login
+        return portal
+
+    def test_waits_for_the_refresh(self):
+        portal = self.portal(UPDATING, UPDATING, UPDATING, DONE)
+        self.assertIn('wemportal_frequency_compressor_hertz 39.0', portal.poll())
+        self.assertEqual(portal.sent, [exporter.TAB_TARGET] + [exporter.TIMER_TARGET] * 3)
+        self.assertEqual(portal.logins, 0)
+
+    def test_refresh_timeout(self):
+        portal = self.portal(UPDATING, UPDATING)
+        with mock.patch.object(exporter, 'REFRESH_TIMEOUT', 0), self.assertRaises(exporter.StaleData):
+            portal.poll()
+        self.assertEqual(len(portal.sent), 2)
+
+    def test_logs_in_again_when_the_session_expired(self):
+        portal = self.portal(LOGIN, UPDATING, DONE)
+        portal.poll()
+        self.assertEqual(portal.logins, 1)
+
+    def test_logs_in_again_only_once(self):
+        portal = self.portal(ERROR, ERROR)
+        with self.assertRaises(exporter.PageError):
+            portal.poll()
+        self.assertEqual(portal.logins, 1)
+        self.assertEqual(len(portal.sent), 2)
+
+    def test_missing_table(self):
+        portal = self.portal(UPDATING, DONE.replace('simpleDataNameCell', 'other'), UPDATING, DONE)
+        portal.poll()
+        self.assertEqual(portal.logins, 1)
+
+    def test_old_snapshot_disagrees_with_modbus(self):
+        portal = self.portal(UPDATING, DONE)
+        portal.modbus = (time.monotonic(), {'current_outside_temperature_celsius': 9.0})
+        with self.assertRaises(exporter.StaleData):
+            portal.poll()
+
+    def test_agrees_with_modbus(self):
+        portal = self.portal(UPDATING, DONE)
+        portal.modbus = (time.monotonic(), {'current_outside_temperature_celsius': 4.3, 'lwt_temperature_celsius': 33.0,
+                                            'heating1_cycles_total': 4320})
+        portal.poll()
+
+    def test_same_values_while_the_compressor_runs(self):
+        portal = self.portal(UPDATING, DONE, UPDATING, DONE)
+        portal.poll()
+        with self.assertRaises(exporter.StaleData):
+            portal.poll()
+
+
 class EstimatedPowerTest(unittest.TestCase):
     def test_heater1_adds_power(self):
         class Client:
@@ -79,7 +165,8 @@ class EstimatedPowerTest(unittest.TestCase):
                 return self.values.get(register, -32768)
 
         def power(heater):
-            return int(samples(exporter.collect(Client(heater), 3500))['wemportal_heatpump_estimated_power_watts'])
+            lines, _ = exporter.collect(Client(heater), 3500)
+            return int(samples(lines)['wemportal_heatpump_estimated_power_watts'])
 
         self.assertEqual(power(1) - power(0), 3500)
 

@@ -130,11 +130,22 @@ read the values of the last poll and never send requests to the portal. If the p
 the Modbus metrics keep working.
 
 Each poll switches to the Fachmann tab, which makes the portal fetch fresh values from the
-heat pump, waits 25 seconds, and then sends the page's own timer postback. If the portal has
-not finished the refresh by then, the poll fails and the old values stay. A poll costs
-3 requests. The exporter keeps one session and logs in again (3 more requests) only when the
-portal answers with its login page. It sends no other postbacks, so it cannot change
-settings.
+heat pump. The page of the tab switch still shows the values of the previous refresh. After
+10 seconds, and then every 5 seconds, the exporter sends the page's own timer postback until
+the refresh is done: the refresh button has lost the class `rbDisabled` and the timer
+`timerUpdateData` is no longer enabled. If that takes more than 60 seconds, the poll fails.
+A poll costs 2 requests for the tab switch plus one per timer postback, usually 4 or 5 in
+total. The exporter sends no other postbacks, so it cannot change settings.
+
+A finished refresh is published only if it is fresh: the outside temperature, LWT and
+Schaltspiele E1 must match the Modbus values of the last scrape (within 1 K, 3 K and 1),
+and while the compressor runs the values must differ from the previous poll. Otherwise the
+poll counts in `web_refresh_failures_total`, and the last good values and their timestamp
+stay.
+
+The exporter keeps one session. When the portal answers with its login page, an error page
+(for example a viewstate error), an unknown page or a page without the table, it logs in
+again (3 requests) and repeats the poll once.
 
 The portal blocks clients that send too many requests. On HTTP 403 or 429 the exporter stops
 and waits 30 minutes, doubling up to 6 hours. After other errors it waits one interval,
@@ -178,13 +189,18 @@ and Modbus reads 0 for month and year. Most names are those of the former portal
 | `crossover_valve_setting_info{value}` | gauge | | Stellung Umschaltventil, for example `Heizkreis` or `Warmwasser` |
 | `device_info{wwp_sg,wwp_cpu,outdoor_unit}` | gauge | | Version WWP-SG, Version WWP-CPU, Außengerät Variante |
 | `web_up` | gauge | | 1 if the last poll got fresh values |
-| `web_last_success_timestamp_seconds` | gauge | s | Time of the last poll with fresh values |
+| `web_last_success_timestamp_seconds` | gauge | s | Time of the last poll with confirmed fresh values |
 | `web_blocked` | gauge | | 1 while backing off after HTTP 403 or 429 |
 | `web_requests_total` | counter | | HTTP requests sent to the portal, redirects included |
+| `web_poll_requests` | gauge | | HTTP requests of the last poll |
+| `web_logins_total` | counter | | Logins |
+| `web_refresh_failures_total` | counter | | Polls whose refresh did not finish within 60 s or gave old values |
+| `web_refresh_seconds` | gauge | s | Time from the tab switch to the finished refresh in the last successful poll |
 
 The login, the form fields of the tab switch and the table layout come from
 [hass-WEM-Portal](https://github.com/erikkastelec/hass-WEM-Portal) (MIT, Copyright (c) 2021
-Erik Kastelec). The tests in `tests/` parse a saved, anonymized Fachmann page.
+Erik Kastelec). The tests in `tests/` use saved, anonymized Fachmann pages during and after a refresh, and
+small login and error pages.
 
 ## NixOS
 
